@@ -203,6 +203,35 @@ def rolling_positive(weeks:list[dict[str,Any]], n:int=26)->float:
         vals.append(r>0)
     return sum(vals)/len(vals) if vals else 0.0
 
+def longest_below_prior_high(curve:list[dict[str,Any]])->int:
+    peak=-1.0
+    run=0
+    worst=0
+    for x in curve:
+        e=float(x["equity"])
+        if e>peak+1e-12:
+            peak=e
+            run=0
+        else:
+            run+=1
+            worst=max(worst,run)
+    return worst
+
+def longest_flat_or_down(curve:list[dict[str,Any]], tolerance:float=.002)->int:
+    if len(curve)<2:return 0
+    worst=0
+    run=0
+    anchor=float(curve[0]["equity"])
+    for x in curve[1:]:
+        e=float(x["equity"])
+        if e <= anchor*(1+tolerance):
+            run+=1
+            worst=max(worst,run)
+        else:
+            anchor=e
+            run=0
+    return worst
+
 def stats(weeks:list[dict[str,Any]], curve:list[dict[str,Any]], initial:float)->dict[str,Any]:
     final=float(curve[-1]["equity"]); years=max((len(weeks)*7)/365.25,1/365.25)
     cagr=(final/initial)**(1/years)-1 if final>0 else -1
@@ -215,7 +244,12 @@ def stats(weeks:list[dict[str,Any]], curve:list[dict[str,Any]], initial:float)->
         "vol":sd*math.sqrt(52),"sharpe":(fmean(rs)/sd*math.sqrt(52) if sd else 0),
         "sortino":(fmean(rs)/downside*math.sqrt(52) if downside else 0),
         "positive_weeks":sum(r>0 for r in rs)/len(rs) if rs else 0,
-        "r2":log_r2(curve),"rolling_26w_positive":rolling_positive(weeks,26),
+        "r2":log_r2(curve),
+        "rolling_8w_positive":rolling_positive(weeks,8),
+        "rolling_13w_positive":rolling_positive(weeks,13),
+        "rolling_26w_positive":rolling_positive(weeks,26),
+        "longest_below_high_weeks":longest_below_prior_high(curve),
+        "longest_flat_or_down_weeks":longest_flat_or_down(curve),
     }
 
 def run_policy(stores:dict[str,Any], params:dict[str,Any], start:datetime, end:datetime, initial:float=INITIAL)->dict[str,Any]:
@@ -254,41 +288,54 @@ def run_policy(stores:dict[str,Any], params:dict[str,Any], start:datetime, end:d
             "regimes":dict(regimes),"bots":dict(bots),"pairs":dict(pairs)}
 
 def objective(s:dict[str,Any])->float:
-    # V2: prioriza una curva estructuralmente alcista y estable, no solo el capital final.
-    dd_pen=max(0.0,abs(s["mdd"])-.15)
-    vol_pen=max(0.0,s["vol"]-.25)
-    consistency_pen=max(0.0,.70-s["rolling_26w_positive"])
-    return 0.90*s["cagr"] + .34*s["r2"] + .34*s["rolling_26w_positive"] - 2.40*dd_pen - .45*vol_pen - .30*consistency_pen
+    # V3: el objetivo principal es continuidad del crecimiento.
+    dd_pen=max(0.0,abs(s["mdd"])-.12)
+    vol_pen=max(0.0,s["vol"]-.20)
+    p8=max(0.0,.80-s["rolling_8w_positive"])
+    p13=max(0.0,.75-s["rolling_13w_positive"])
+    p26=max(0.0,.70-s["rolling_26w_positive"])
+    stale=max(0.0,(s["longest_flat_or_down_weeks"]-18)/52)
+    recovery=max(0.0,(s["longest_below_high_weeks"]-26)/52)
+    return (
+        0.42*s["cagr"] + 0.38*s["r2"]
+        + 0.42*s["rolling_8w_positive"]
+        + 0.48*s["rolling_13w_positive"]
+        + 0.55*s["rolling_26w_positive"]
+        - 3.00*dd_pen - .55*vol_pen
+        - .85*p8 - .95*p13 - 1.05*p26
+        - .80*stale - .65*recovery
+    )
 
 def parameter_grid():
     out=[]
-    # 24 configuraciones, elegidas solo con el tramo de entrenamiento.
-    for bull_exp in (.72,.84,.92):
-      for side_exp in (.08,.18):
-       for transition_exp in (.00,.08):
-        for topn in (2,3):
-         out.append({
-          "bull_exp":bull_exp,
-          "rebound_exp":min(.68,bull_exp-.12),
-          "side_exp":side_exp,
-          "transition_exp":transition_exp,
-          "bear_exp":.04,
-          "bull_mom90":.10,
-          "breadth_bull":.55,
-          "breadth_rebound":.45,
-          "rebound_mom28":.055,
-          "bear_mom90":-.07,
-          "side_mom28":.045,
-          "event_cut":.65,
-          "asset_mom28_min":.015,
-          "high_vol":.72,
-          "grid_mom_abs":.045,
-          "grid_vol_max":.68,
-          "fund_min":0.00005,
-          "topn":topn,
-          "switch_margin":.060,
-          "max_asset":.38
-         })
+    # V3: buscamos continuidad, aceptando menor retorno final si la curva es más estable.
+    for bull_exp in (.50,.62,.72):
+      for side_exp in (.12,.22,.32):
+       for transition_exp in (.06,.14):
+        for bear_exp in (.04,.10):
+         for topn in (2,3):
+          out.append({
+           "bull_exp":bull_exp,
+           "rebound_exp":min(.56,bull_exp-.06),
+           "side_exp":side_exp,
+           "transition_exp":transition_exp,
+           "bear_exp":bear_exp,
+           "bull_mom90":.07,
+           "breadth_bull":.45,
+           "breadth_rebound":.35,
+           "rebound_mom28":.025,
+           "bear_mom90":-.09,
+           "side_mom28":.07,
+           "event_cut":.65,
+           "asset_mom28_min":-.005,
+           "high_vol":.82,
+           "grid_mom_abs":.075,
+           "grid_vol_max":.82,
+           "fund_min":0.000015,
+           "topn":topn,
+           "switch_margin":.085,
+           "max_asset":.34
+          })
     return out
 
 def run():
@@ -325,7 +372,7 @@ def run():
 
         RESULT={
           "status":"complete",
-          "research_type":"Independent weekly regime/bot research V2; stability-first and does NOT use current app scoring/allocation.",
+          "research_type":"Independent weekly regime/bot research V3; continuity-first and does NOT use current app scoring/allocation.",
           "period":{"start":START.date().isoformat(),"train_end":train_end.date().isoformat(),"end":latest.date().isoformat(),"weeks":len(full["weeks"])},
           "best_params":best_params,"train":train["stats"],"validation":valid["stats"],"full":full["stats"],
           "btc_buy_hold_final":btc_final,
@@ -338,7 +385,7 @@ def run():
              "bots":"Spot Grid, Spot DCA, Recurring Buy, Smart Arbitrage. Cash/USDT is an explicit valid allocation.",
              "selection":"Independent regime rules using only prior price/volatility/momentum/breadth and known event-risk windows.",
              "validation":"Parameters selected only on training period; 2025+ kept out-of-sample.",
-             "objective":"Stability-first: CAGR + log-equity trend R² + positive rolling 26-week windows, with strong penalties above 15% drawdown, excess volatility and low 26-week consistency.",
+             "objective":"Continuity-first: maximize positive 8/13/26-week windows and trend smoothness, while penalizing long stagnation, slow recovery, drawdown above 12%, excess volatility, then reward CAGR.",
              "news_overlay":"Only a small set of dated systemic negative events, applied from their public date forward; no future headlines used.",
              "limitations":"Execution is a reproducible proxy, not exact historical private OKX fills; no claim of future profitability."
           }
