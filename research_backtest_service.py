@@ -133,6 +133,23 @@ def position_return(bot:str, store:dict[str,Any], state:dict[str,Any], a_ms:int,
         return futures_dca_short_return(store,a_ms,b_ms)
     return strategy_return(bot,store,state,a_ms,b_ms,newly_opened)
 
+def carry_sleeve_return(features:dict[str,dict[str,float]], stores:dict[str,Any], dt:datetime, a_ms:int, b_ms:int, p:dict[str,Any])->dict[str,Any]:
+    # Delta-neutral carry: selección por funding conocido al INICIO de la semana.
+    if event_risk(dt)[0] >= p["event_cut"]:
+        return {"return":0.0,"pairs":[]}
+    ranked=[]
+    for pair in features:
+        current=last_funding(stores[pair],a_ms)
+        if current >= p["carry_fund_min"]:
+            ranked.append((current,pair))
+    ranked.sort(reverse=True)
+    chosen=[pair for _,pair in ranked[:2]]
+    if not chosen:
+        return {"return":0.0,"pairs":[]}
+    # Realización usa funding de la semana siguiente, desconocido al seleccionar.
+    rets=[strategy_arbitrage(stores[pair],a_ms,b_ms,True) for pair in chosen]
+    return {"return":fmean(rets),"pairs":chosen}
+
 def choose(features:dict[str,dict[str,float]], stores:dict[str,Any], dt:datetime, prev:list[dict[str,Any]], p:dict[str,Any])->dict[str,Any]:
     state=broad_state(features,dt,p)
     regime=state["regime"]
@@ -299,6 +316,9 @@ def run_policy(stores:dict[str,Any], params:dict[str,Any], start:datetime, end:d
             dt+=WEEK; continue
         dec=choose(feats,stores,dt,prev,params)
         wr=0.0; now=[]
+        carry=carry_sleeve_return(feats,stores,dt,t_ms,b_ms,params)
+        carry_weight=params["carry_weight"] if carry["pairs"] else 0.0
+        wr += carry_weight*carry["return"]
         for pos in dec["positions"]:
             state={"metrics":{"atr_pct":pos["atr_pct"]}}
             key=(pos["pair"],pos["bot"])
@@ -312,8 +332,9 @@ def run_policy(stores:dict[str,Any], params:dict[str,Any], start:datetime, end:d
         switches+=len(old.symmetric_difference(new))
         e0=eq; eq=max(.01,eq*(1+wr))
         weeks.append({"date":dt.date().isoformat(),"return":wr,"return_pct":wr*100,"equity_start":e0,"equity_end":eq,
-                      "regime":dec["regime"],"cash_pct":dec["cash"]*100,
+                      "regime":dec["regime"],"cash_pct":max(0.0,dec["cash"]-carry_weight)*100,
                       "positions":[{"pair":x["pair"],"bot":x["bot"],"weight_pct":x["weight"]*100} for x in now],
+                      "carry_sleeve":{"weight_pct":carry_weight*100,"return_pct":carry["return"]*100,"pairs":carry["pairs"]},
                       "event":dec["context"].get("event")})
         curve.append({"date":(dt+WEEK).date().isoformat(),"equity":eq})
         regimes[dec["regime"]]+=1; prev=now; dt+=WEEK
@@ -342,35 +363,36 @@ def objective(s:dict[str,Any])->float:
 
 def parameter_grid():
     out=[]
-    # V4: nueva arquitectura. El bear sleeve usa Futures DCA Short 1x como proxy.
+    # V7: V4 + sleeve delta-neutral dedicado a funding carry.
     for bull_exp in (.46,.56,.66):
-      for side_exp in (.10,.18):
-       for transition_exp in (.05,.10):
-        for bear_exp in (.16,.24,.32):
-         for topn in (2,3):
-          out.append({
-           "bull_exp":bull_exp,
-           "rebound_exp":min(.54,bull_exp-.04),
-           "side_exp":side_exp,
-           "transition_exp":transition_exp,
-           "bear_exp":bear_exp,
-           "bull_mom90":.07,
-           "breadth_bull":.45,
-           "breadth_rebound":.35,
-           "rebound_mom28":.025,
-           "bear_mom90":-.07,
-           "side_mom28":.07,
-           "event_cut":.65,
-           "asset_mom28_min":-.005,
-           "high_vol":.82,
-           "grid_mom_abs":.075,
-           "grid_vol_max":.82,
-           "fund_min":0.00002,
-           "short_mom28_max":-.025,
-           "topn":topn,
-           "switch_margin":.085,
-           "max_asset":.34
-          })
+      for side_exp in (.08,.14):
+       for transition_exp in (.06,.10):
+        for carry_weight in (.12,.20,.28):
+         out.append({
+          "bull_exp":bull_exp,
+          "rebound_exp":min(.54,bull_exp-.04),
+          "side_exp":side_exp,
+          "transition_exp":transition_exp,
+          "bear_exp":.16,
+          "bull_mom90":.07,
+          "breadth_bull":.45,
+          "breadth_rebound":.35,
+          "rebound_mom28":.025,
+          "bear_mom90":-.07,
+          "side_mom28":.07,
+          "event_cut":.65,
+          "asset_mom28_min":-.005,
+          "high_vol":.82,
+          "grid_mom_abs":.075,
+          "grid_vol_max":.82,
+          "fund_min":0.00002,
+          "carry_fund_min":0.000025,
+          "short_mom28_max":-.025,
+          "topn":2,
+          "switch_margin":.085,
+          "max_asset":.34,
+          "carry_weight":carry_weight
+         })
     return out
 
 def run():
@@ -407,7 +429,7 @@ def run():
 
         RESULT={
           "status":"complete",
-          "research_type":"Independent weekly regime/bot research V4; continuity-first with controlled bearish futures sleeve.",
+          "research_type":"Independent weekly regime/bot research V7; continuity-first with bearish sleeve plus dedicated delta-neutral funding carry.",
           "period":{"start":START.date().isoformat(),"train_end":train_end.date().isoformat(),"end":latest.date().isoformat(),"weeks":len(full["weeks"])},
           "best_params":best_params,"train":train["stats"],"validation":valid["stats"],"full":full["stats"],
           "btc_buy_hold_final":btc_final,
@@ -417,12 +439,12 @@ def run():
           "methodology":{
              "decision_frequency":"Weekly Monday 00:00 UTC.",
              "data":"Binance Vision 1H spot + USD-M funding; daily candles aggregated point-in-time.",
-             "bots":"Spot Grid, Spot DCA, Recurring Buy, Smart Arbitrage plus a transparent 1x Futures DCA Short proxy in confirmed bear regimes. Cash/USDT remains valid.",
+             "bots":"Spot Grid, Spot DCA, Recurring Buy, Smart Arbitrage, 1x Futures DCA Short in confirmed bear regimes, plus a dedicated delta-neutral Smart Arbitrage funding-carry sleeve. Cash/USDT remains valid.",
              "selection":"Independent regime rules using only prior price/volatility/momentum/breadth and known event-risk windows.",
              "validation":"Parameters selected only on training period; 2025+ kept out-of-sample.",
-             "objective":"Continuity-first: minimize long stagnation and slow recovery, maximize positive 8/13/26-week windows and trend smoothness, then reward CAGR. V4 adds controlled bearish return potential instead of relying only on cash.",
+             "objective":"Continuity-first: minimize long stagnation and slow recovery, maximize positive 8/13/26-week windows and trend smoothness, then reward CAGR. V7 adds low-direction funding carry selected only from funding known at the start of each week.",
              "news_overlay":"Only a small set of dated systemic negative events, applied from their public date forward; no future headlines used.",
-             "limitations":"Execution is a reproducible proxy, not exact historical private OKX fills. Futures DCA Short is modeled at 1x with daily tranches and conservative costs; no liquidation model because no leverage is used. No claim of future profitability."
+             "limitations":"Execution is a reproducible proxy, not exact historical private OKX fills. Futures DCA Short is 1x. Funding carry is delta-neutral, selected from start-of-week funding and charged conservative weekly opening costs; realized funding may change during the week. No claim of future profitability."
           }
         }
         log(f"COMPLETE full={full['stats']['final']:.2f} CAGR={full['stats']['cagr']*100:.2f}% MDD={full['stats']['mdd']*100:.2f}% valid={valid['stats']['return']*100:.2f}%")
