@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 
 from backtest_service import (
     PAIRS, START, TARGET_END, download_symbol, build_store, between_rows,
-    last_funding, strategy_return
+    last_funding, strategy_return, strategy_arbitrage
 )
 
 RESULT: dict[str, Any] = {"status":"initializing","progress":"Preparando investigación independiente"}
