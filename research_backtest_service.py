@@ -133,6 +133,29 @@ def position_return(bot:str, store:dict[str,Any], state:dict[str,Any], a_ms:int,
         return futures_dca_short_return(store,a_ms,b_ms)
     return strategy_return(bot,store,state,a_ms,b_ms,newly_opened)
 
+def neutral_grid_sleeve_return(features:dict[str,dict[str,float]], stores:dict[str,Any], regime:str, a_ms:int, b_ms:int)->dict[str,Any]:
+    # Futures Grid neutral proxy: usa el motor de Spot Grid pero neutraliza la beta inicial ~50%.
+    # Solo se activa con señales PREVIAS de lateral/transición.
+    if regime not in {"sideways","transition"}:
+        return {"return":0.0,"pair":None}
+    candidates=[]
+    for pair,f in features.items():
+        if abs(f["mom28"]) <= .085 and f["vol28"] <= .95:
+            score=f["atr_pct"] - 8.0*abs(f["mom28"])
+            candidates.append((score,pair,f))
+    if not candidates:
+        return {"return":0.0,"pair":None}
+    _,pair,f=max(candidates,key=lambda x:x[0])
+    rows=between_rows(stores[pair],a_ms,b_ms)
+    if len(rows)<24:
+        return {"return":0.0,"pair":None}
+    grid=strategy_return("Spot Grid",stores[pair],{"metrics":{"atr_pct":f["atr_pct"]}},a_ms,b_ms,True)
+    a=float(rows[0][1]); z=float(rows[-1][4])
+    underlying=(z/a-1) if a>0 else 0.0
+    # Quita la exposición spot inicial del 50% y añade coste de cobertura.
+    neutral=grid-.50*underlying-.0010
+    return {"return":max(-.12,min(.12,neutral)),"pair":pair}
+
 def choose(features:dict[str,dict[str,float]], stores:dict[str,Any], dt:datetime, prev:list[dict[str,Any]], p:dict[str,Any])->dict[str,Any]:
     state=broad_state(features,dt,p)
     regime=state["regime"]
@@ -299,6 +322,9 @@ def run_policy(stores:dict[str,Any], params:dict[str,Any], start:datetime, end:d
             dt+=WEEK; continue
         dec=choose(feats,stores,dt,prev,params)
         wr=0.0; now=[]
+        ng=neutral_grid_sleeve_return(feats,stores,dec["regime"],t_ms,b_ms)
+        ng_weight=params["ng_weight"] if ng["pair"] else 0.0
+        wr += ng_weight*ng["return"]
         for pos in dec["positions"]:
             state={"metrics":{"atr_pct":pos["atr_pct"]}}
             key=(pos["pair"],pos["bot"])
@@ -312,8 +338,9 @@ def run_policy(stores:dict[str,Any], params:dict[str,Any], start:datetime, end:d
         switches+=len(old.symmetric_difference(new))
         e0=eq; eq=max(.01,eq*(1+wr))
         weeks.append({"date":dt.date().isoformat(),"return":wr,"return_pct":wr*100,"equity_start":e0,"equity_end":eq,
-                      "regime":dec["regime"],"cash_pct":dec["cash"]*100,
+                      "regime":dec["regime"],"cash_pct":max(0.0,dec["cash"]-ng_weight)*100,
                       "positions":[{"pair":x["pair"],"bot":x["bot"],"weight_pct":x["weight"]*100} for x in now],
+                      "neutral_grid":{"weight_pct":ng_weight*100,"return_pct":ng["return"]*100,"pair":ng["pair"]},
                       "event":dec["context"].get("event")})
         curve.append({"date":(dt+WEEK).date().isoformat(),"equity":eq})
         regimes[dec["regime"]]+=1; prev=now; dt+=WEEK
@@ -342,35 +369,35 @@ def objective(s:dict[str,Any])->float:
 
 def parameter_grid():
     out=[]
-    # V4: nueva arquitectura. El bear sleeve usa Futures DCA Short 1x como proxy.
+    # V8: V4 + sleeve Futures Grid neutral en lateral/transición.
     for bull_exp in (.46,.56,.66):
-      for side_exp in (.10,.18):
-       for transition_exp in (.05,.10):
-        for bear_exp in (.16,.24,.32):
-         for topn in (2,3):
-          out.append({
-           "bull_exp":bull_exp,
-           "rebound_exp":min(.54,bull_exp-.04),
-           "side_exp":side_exp,
-           "transition_exp":transition_exp,
-           "bear_exp":bear_exp,
-           "bull_mom90":.07,
-           "breadth_bull":.45,
-           "breadth_rebound":.35,
-           "rebound_mom28":.025,
-           "bear_mom90":-.07,
-           "side_mom28":.07,
-           "event_cut":.65,
-           "asset_mom28_min":-.005,
-           "high_vol":.82,
-           "grid_mom_abs":.075,
-           "grid_vol_max":.82,
-           "fund_min":0.00002,
-           "short_mom28_max":-.025,
-           "topn":topn,
-           "switch_margin":.085,
-           "max_asset":.34
-          })
+      for side_exp in (.06,.10):
+       for transition_exp in (.04,.08):
+        for ng_weight in (.10,.18,.26):
+         out.append({
+          "bull_exp":bull_exp,
+          "rebound_exp":min(.54,bull_exp-.04),
+          "side_exp":side_exp,
+          "transition_exp":transition_exp,
+          "bear_exp":.16,
+          "bull_mom90":.07,
+          "breadth_bull":.45,
+          "breadth_rebound":.35,
+          "rebound_mom28":.025,
+          "bear_mom90":-.07,
+          "side_mom28":.07,
+          "event_cut":.65,
+          "asset_mom28_min":-.005,
+          "high_vol":.82,
+          "grid_mom_abs":.075,
+          "grid_vol_max":.82,
+          "fund_min":0.00002,
+          "short_mom28_max":-.025,
+          "topn":2,
+          "switch_margin":.085,
+          "max_asset":.34,
+          "ng_weight":ng_weight
+         })
     return out
 
 def run():
@@ -407,7 +434,7 @@ def run():
 
         RESULT={
           "status":"complete",
-          "research_type":"Independent weekly regime/bot research V4; continuity-first with controlled bearish futures sleeve.",
+          "research_type":"Independent weekly regime/bot research V8; continuity-first with bearish sleeve plus neutral Futures Grid sleeve.",
           "period":{"start":START.date().isoformat(),"train_end":train_end.date().isoformat(),"end":latest.date().isoformat(),"weeks":len(full["weeks"])},
           "best_params":best_params,"train":train["stats"],"validation":valid["stats"],"full":full["stats"],
           "btc_buy_hold_final":btc_final,
@@ -417,12 +444,12 @@ def run():
           "methodology":{
              "decision_frequency":"Weekly Monday 00:00 UTC.",
              "data":"Binance Vision 1H spot + USD-M funding; daily candles aggregated point-in-time.",
-             "bots":"Spot Grid, Spot DCA, Recurring Buy, Smart Arbitrage plus a transparent 1x Futures DCA Short proxy in confirmed bear regimes. Cash/USDT remains valid.",
+             "bots":"Spot Grid, Spot DCA, Recurring Buy, Smart Arbitrage, 1x Futures DCA Short in confirmed bear regimes, plus a beta-neutral Futures Grid proxy in sideways/transition regimes. Cash/USDT remains valid.",
              "selection":"Independent regime rules using only prior price/volatility/momentum/breadth and known event-risk windows.",
              "validation":"Parameters selected only on training period; 2025+ kept out-of-sample.",
-             "objective":"Continuity-first: minimize long stagnation and slow recovery, maximize positive 8/13/26-week windows and trend smoothness, then reward CAGR. V4 adds controlled bearish return potential instead of relying only on cash.",
+             "objective":"Continuity-first: minimize long stagnation and slow recovery, maximize positive 8/13/26-week windows and trend smoothness, then reward CAGR. V8 adds neutral grid capture specifically during sideways/transition regimes.",
              "news_overlay":"Only a small set of dated systemic negative events, applied from their public date forward; no future headlines used.",
-             "limitations":"Execution is a reproducible proxy, not exact historical private OKX fills. Futures DCA Short is modeled at 1x with daily tranches and conservative costs; no liquidation model because no leverage is used. No claim of future profitability."
+             "limitations":"Execution is a reproducible proxy, not exact historical private OKX fills. Futures DCA Short is 1x. Neutral Futures Grid is approximated from the existing grid engine by removing its initial 50% spot beta and charging hedge costs; this is intentionally conservative but not an exact OKX fill simulation. No claim of future profitability."
           }
         }
         log(f"COMPLETE full={full['stats']['final']:.2f} CAGR={full['stats']['cagr']*100:.2f}% MDD={full['stats']['mdd']*100:.2f}% valid={valid['stats']['return']*100:.2f}%")
