@@ -133,6 +133,39 @@ def position_return(bot:str, store:dict[str,Any], state:dict[str,Any], a_ms:int,
         return futures_dca_short_return(store,a_ms,b_ms)
     return strategy_return(bot,store,state,a_ms,b_ms,newly_opened)
 
+def trend_sleeve_return(features:dict[str,dict[str,float]], stores:dict[str,Any], a_ms:int, b_ms:int)->dict[str,Any]:
+    # Time-series momentum: cada activo puede estar long o short según SU propia tendencia previa.
+    # No usa el retorno de la semana para decidir dirección.
+    candidates=[]
+    for pair,f in features.items():
+        rows=between_rows(stores[pair],a_ms,b_ms)
+        if len(rows)<24:
+            continue
+        strength=abs(.55*f["mom28"]+.35*f["mom90"])+.08*abs(f["range_pos"]-.5)
+        direction=0
+        if f["above50"] and f["mom28"]>0 and f["mom90"]>0:
+            direction=1
+        elif (not f["above50"]) and f["mom28"]<0 and f["mom90"]<0:
+            direction=-1
+        if direction:
+            candidates.append((strength,pair,direction))
+    candidates.sort(reverse=True)
+    chosen=candidates[:3]
+    if not chosen:
+        return {"return":0.0,"legs":[]}
+    leg_returns=[]
+    legs=[]
+    for _,pair,direction in chosen:
+        rows=between_rows(stores[pair],a_ms,b_ms)
+        a=float(rows[0][1]); z=float(rows[-1][4])
+        raw=(z/a-1) if a>0 else 0.0
+        # 1x directional futures proxy; short simply inverts underlying return.
+        lr=direction*raw-0.0012
+        lr=max(-.22,min(.22,lr))
+        leg_returns.append(lr)
+        legs.append({"pair":pair,"side":"LONG" if direction>0 else "SHORT","return_pct":lr*100})
+    return {"return":fmean(leg_returns),"legs":legs}
+
 def choose(features:dict[str,dict[str,float]], stores:dict[str,Any], dt:datetime, prev:list[dict[str,Any]], p:dict[str,Any])->dict[str,Any]:
     state=broad_state(features,dt,p)
     regime=state["regime"]
@@ -299,6 +332,9 @@ def run_policy(stores:dict[str,Any], params:dict[str,Any], start:datetime, end:d
             dt+=WEEK; continue
         dec=choose(feats,stores,dt,prev,params)
         wr=0.0; now=[]
+        trend=trend_sleeve_return(feats,stores,t_ms,b_ms)
+        trend_weight=params["trend_weight"]
+        wr += trend_weight*trend["return"]
         for pos in dec["positions"]:
             state={"metrics":{"atr_pct":pos["atr_pct"]}}
             key=(pos["pair"],pos["bot"])
@@ -312,8 +348,9 @@ def run_policy(stores:dict[str,Any], params:dict[str,Any], start:datetime, end:d
         switches+=len(old.symmetric_difference(new))
         e0=eq; eq=max(.01,eq*(1+wr))
         weeks.append({"date":dt.date().isoformat(),"return":wr,"return_pct":wr*100,"equity_start":e0,"equity_end":eq,
-                      "regime":dec["regime"],"cash_pct":dec["cash"]*100,
+                      "regime":dec["regime"],"cash_pct":max(0.0,dec["cash"]-trend_weight)*100,
                       "positions":[{"pair":x["pair"],"bot":x["bot"],"weight_pct":x["weight"]*100} for x in now],
+                      "trend_sleeve":{"weight_pct":trend_weight*100,"return_pct":trend["return"]*100,"legs":trend["legs"]},
                       "event":dec["context"].get("event")})
         curve.append({"date":(dt+WEEK).date().isoformat(),"equity":eq})
         regimes[dec["regime"]]+=1; prev=now; dt+=WEEK
@@ -342,15 +379,15 @@ def objective(s:dict[str,Any])->float:
 
 def parameter_grid():
     out=[]
-    # V4: nueva arquitectura. El bear sleeve usa Futures DCA Short 1x como proxy.
-    for bull_exp in (.46,.56,.66):
-      for side_exp in (.10,.18):
-       for transition_exp in (.05,.10):
-        for bear_exp in (.16,.24,.32):
-         for topn in (2,3):
+    # V6: V4 + sleeve de time-series momentum long/short.
+    for bull_exp in (.42,.50,.58):
+      for side_exp in (.06,.10):
+       for transition_exp in (.06,.10):
+        for bear_exp in (.12,.18):
+         for trend_weight in (.14,.20,.26):
           out.append({
            "bull_exp":bull_exp,
-           "rebound_exp":min(.54,bull_exp-.04),
+           "rebound_exp":min(.50,bull_exp-.02),
            "side_exp":side_exp,
            "transition_exp":transition_exp,
            "bear_exp":bear_exp,
@@ -367,9 +404,10 @@ def parameter_grid():
            "grid_vol_max":.82,
            "fund_min":0.00002,
            "short_mom28_max":-.025,
-           "topn":topn,
+           "topn":2,
            "switch_margin":.085,
-           "max_asset":.34
+           "max_asset":.34,
+           "trend_weight":trend_weight
           })
     return out
 
@@ -407,7 +445,7 @@ def run():
 
         RESULT={
           "status":"complete",
-          "research_type":"Independent weekly regime/bot research V4; continuity-first with controlled bearish futures sleeve.",
+          "research_type":"Independent weekly regime/bot research V6; continuity-first with regime bots plus 1x long/short time-series momentum sleeve.",
           "period":{"start":START.date().isoformat(),"train_end":train_end.date().isoformat(),"end":latest.date().isoformat(),"weeks":len(full["weeks"])},
           "best_params":best_params,"train":train["stats"],"validation":valid["stats"],"full":full["stats"],
           "btc_buy_hold_final":btc_final,
@@ -417,12 +455,12 @@ def run():
           "methodology":{
              "decision_frequency":"Weekly Monday 00:00 UTC.",
              "data":"Binance Vision 1H spot + USD-M funding; daily candles aggregated point-in-time.",
-             "bots":"Spot Grid, Spot DCA, Recurring Buy, Smart Arbitrage plus a transparent 1x Futures DCA Short proxy in confirmed bear regimes. Cash/USDT remains valid.",
+             "bots":"Spot Grid, Spot DCA, Recurring Buy, Smart Arbitrage, 1x Futures DCA Short in confirmed bear regimes, plus a diversified 1x Signal Bot trend sleeve that can be long or short per asset. Cash/USDT remains valid.",
              "selection":"Independent regime rules using only prior price/volatility/momentum/breadth and known event-risk windows.",
              "validation":"Parameters selected only on training period; 2025+ kept out-of-sample.",
-             "objective":"Continuity-first: minimize long stagnation and slow recovery, maximize positive 8/13/26-week windows and trend smoothness, then reward CAGR. V4 adds controlled bearish return potential instead of relying only on cash.",
+             "objective":"Continuity-first: minimize long stagnation and slow recovery, maximize positive 8/13/26-week windows and trend smoothness, then reward CAGR. V6 adds diversified long/short time-series momentum to seek returns in both rising and falling trends.",
              "news_overlay":"Only a small set of dated systemic negative events, applied from their public date forward; no future headlines used.",
-             "limitations":"Execution is a reproducible proxy, not exact historical private OKX fills. Futures DCA Short is modeled at 1x with daily tranches and conservative costs; no liquidation model because no leverage is used. No claim of future profitability."
+             "limitations":"Execution is a reproducible proxy, not exact historical private OKX fills. Futures components are modeled at 1x with conservative weekly costs and no leverage/liquidation. Trend direction uses only prior 28/90-day momentum and EMA state. No claim of future profitability."
           }
         }
         log(f"COMPLETE full={full['stats']['final']:.2f} CAGR={full['stats']['cagr']*100:.2f}% MDD={full['stats']['mdd']*100:.2f}% valid={valid['stats']['return']*100:.2f}%")
