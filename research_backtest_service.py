@@ -133,6 +133,25 @@ def position_return(bot:str, store:dict[str,Any], state:dict[str,Any], a_ms:int,
         return futures_dca_short_return(store,a_ms,b_ms)
     return strategy_return(bot,store,state,a_ms,b_ms,newly_opened)
 
+def relative_value_return(features:dict[str,dict[str,float]], stores:dict[str,Any], a_ms:int, b_ms:int)->dict[str,Any]:
+    # Signal Bot market-neutral: long los dos mejores y short los dos peores según señales PREVIAS.
+    eligible=[(p,f) for p,f in features.items() if between_rows(stores[p],a_ms,b_ms)]
+    if len(eligible)<6:
+        return {"return":0.0,"long":[],"short":[]}
+    ranked=sorted(eligible,key=lambda kv:xs_score(kv[1]),reverse=True)
+    longs=[p for p,_ in ranked[:2]]
+    shorts=[p for p,_ in ranked[-2:]]
+    def raw_week(p:str)->float:
+        rows=between_rows(stores[p],a_ms,b_ms)
+        if len(rows)<2:return 0.0
+        a=float(rows[0][1]); z=float(rows[-1][4])
+        return z/a-1 if a>0 else 0.0
+    long_r=fmean([raw_week(p) for p in longs])
+    short_r=fmean([raw_week(p) for p in shorts])
+    # 50/50 long-short dentro del sleeve; costes conservadores por rebalance semanal.
+    r=.5*long_r-.5*short_r-0.0018
+    return {"return":max(-.20,min(.20,r)),"long":longs,"short":shorts}
+
 def choose(features:dict[str,dict[str,float]], stores:dict[str,Any], dt:datetime, prev:list[dict[str,Any]], p:dict[str,Any])->dict[str,Any]:
     state=broad_state(features,dt,p)
     regime=state["regime"]
@@ -299,6 +318,10 @@ def run_policy(stores:dict[str,Any], params:dict[str,Any], start:datetime, end:d
             dt+=WEEK; continue
         dec=choose(feats,stores,dt,prev,params)
         wr=0.0; now=[]
+        rv=relative_value_return(feats,stores,t_ms,b_ms)
+        rv_weight=p["rv_weight"]
+        # Sleeve market-neutral pequeño; usa capital de margen y no aumenta exposición neta.
+        wr += rv_weight*rv["return"]
         for pos in dec["positions"]:
             state={"metrics":{"atr_pct":pos["atr_pct"]}}
             key=(pos["pair"],pos["bot"])
@@ -312,8 +335,9 @@ def run_policy(stores:dict[str,Any], params:dict[str,Any], start:datetime, end:d
         switches+=len(old.symmetric_difference(new))
         e0=eq; eq=max(.01,eq*(1+wr))
         weeks.append({"date":dt.date().isoformat(),"return":wr,"return_pct":wr*100,"equity_start":e0,"equity_end":eq,
-                      "regime":dec["regime"],"cash_pct":dec["cash"]*100,
+                      "regime":dec["regime"],"cash_pct":max(0.0,dec["cash"]-rv_weight)*100,
                       "positions":[{"pair":x["pair"],"bot":x["bot"],"weight_pct":x["weight"]*100} for x in now],
+                      "relative_value":{"weight_pct":rv_weight*100,"return_pct":rv["return"]*100,"long":rv["long"],"short":rv["short"]},
                       "event":dec["context"].get("event")})
         curve.append({"date":(dt+WEEK).date().isoformat(),"equity":eq})
         regimes[dec["regime"]]+=1; prev=now; dt+=WEEK
@@ -342,15 +366,15 @@ def objective(s:dict[str,Any])->float:
 
 def parameter_grid():
     out=[]
-    # V4: nueva arquitectura. El bear sleeve usa Futures DCA Short 1x como proxy.
-    for bull_exp in (.46,.56,.66):
-      for side_exp in (.10,.18):
-       for transition_exp in (.05,.10):
-        for bear_exp in (.16,.24,.32):
-         for topn in (2,3):
+    # V5: V4 + sleeve market-neutral Signal Bot de fuerza relativa.
+    for bull_exp in (.50,.58):
+      for side_exp in (.08,.14):
+       for transition_exp in (.06,.10):
+        for bear_exp in (.14,.20):
+         for rv_weight in (.08,.12,.16):
           out.append({
            "bull_exp":bull_exp,
-           "rebound_exp":min(.54,bull_exp-.04),
+           "rebound_exp":min(.52,bull_exp-.04),
            "side_exp":side_exp,
            "transition_exp":transition_exp,
            "bear_exp":bear_exp,
@@ -367,9 +391,10 @@ def parameter_grid():
            "grid_vol_max":.82,
            "fund_min":0.00002,
            "short_mom28_max":-.025,
-           "topn":topn,
+           "topn":2,
            "switch_margin":.085,
-           "max_asset":.34
+           "max_asset":.34,
+           "rv_weight":rv_weight
           })
     return out
 
@@ -407,7 +432,7 @@ def run():
 
         RESULT={
           "status":"complete",
-          "research_type":"Independent weekly regime/bot research V4; continuity-first with controlled bearish futures sleeve.",
+          "research_type":"Independent weekly regime/bot research V5; continuity-first with bearish futures plus market-neutral Signal Bot sleeve.",
           "period":{"start":START.date().isoformat(),"train_end":train_end.date().isoformat(),"end":latest.date().isoformat(),"weeks":len(full["weeks"])},
           "best_params":best_params,"train":train["stats"],"validation":valid["stats"],"full":full["stats"],
           "btc_buy_hold_final":btc_final,
@@ -417,12 +442,12 @@ def run():
           "methodology":{
              "decision_frequency":"Weekly Monday 00:00 UTC.",
              "data":"Binance Vision 1H spot + USD-M funding; daily candles aggregated point-in-time.",
-             "bots":"Spot Grid, Spot DCA, Recurring Buy, Smart Arbitrage plus a transparent 1x Futures DCA Short proxy in confirmed bear regimes. Cash/USDT remains valid.",
+             "bots":"Spot Grid, Spot DCA, Recurring Buy, Smart Arbitrage, 1x Futures DCA Short in confirmed bear regimes, plus a small market-neutral Signal Bot relative-strength sleeve. Cash/USDT remains valid.",
              "selection":"Independent regime rules using only prior price/volatility/momentum/breadth and known event-risk windows.",
              "validation":"Parameters selected only on training period; 2025+ kept out-of-sample.",
-             "objective":"Continuity-first: minimize long stagnation and slow recovery, maximize positive 8/13/26-week windows and trend smoothness, then reward CAGR. V4 adds controlled bearish return potential instead of relying only on cash.",
+             "objective":"Continuity-first: minimize long stagnation and slow recovery, maximize positive 8/13/26-week windows and trend smoothness, then reward CAGR. V5 adds a small long-short relative-value sleeve to seek returns during low-direction periods.",
              "news_overlay":"Only a small set of dated systemic negative events, applied from their public date forward; no future headlines used.",
-             "limitations":"Execution is a reproducible proxy, not exact historical private OKX fills. Futures DCA Short is modeled at 1x with daily tranches and conservative costs; no liquidation model because no leverage is used. No claim of future profitability."
+             "limitations":"Execution is a reproducible proxy, not exact historical private OKX fills. Futures DCA Short is 1x with daily tranches. The Signal Bot sleeve is a weekly 50/50 long-short proxy using only prior momentum and conservative rebalance costs. No claim of future profitability."
           }
         }
         log(f"COMPLETE full={full['stats']['final']:.2f} CAGR={full['stats']['cagr']*100:.2f}% MDD={full['stats']['mdd']*100:.2f}% valid={valid['stats']['return']*100:.2f}%")
