@@ -330,6 +330,7 @@ def run():
         }
         log(f"COMPLETE full={full['stats']['final']:.2f} CAGR={full['stats']['cagr']*100:.2f}% MDD={full['stats']['mdd']*100:.2f}% valid={valid['stats']['return']*100:.2f}%")
         print("RESEARCH_RESULT="+json.dumps({k:v for k,v in RESULT.items() if k not in {"equity_curve","weeks_detail"}},ensure_ascii=False),flush=True)
+        print("EQUITY_CURVE="+json.dumps(RESULT["equity_curve"],ensure_ascii=False,separators=(",",":")),flush=True)
     except Exception as exc:
         import traceback; traceback.print_exc()
         RESULT={"status":"error","error":f"{type(exc).__name__}: {exc}"}
