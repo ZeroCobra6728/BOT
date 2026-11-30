@@ -319,7 +319,7 @@ def run_policy(stores:dict[str,Any], params:dict[str,Any], start:datetime, end:d
         dec=choose(feats,stores,dt,prev,params)
         wr=0.0; now=[]
         rv=relative_value_return(feats,stores,t_ms,b_ms)
-        rv_weight=p["rv_weight"]
+        rv_weight=params["rv_weight"]
         # Sleeve market-neutral pequeño; usa capital de margen y no aumenta exposición neta.
         wr += rv_weight*rv["return"]
         for pos in dec["positions"]:
