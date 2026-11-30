@@ -98,7 +98,7 @@ def broad_state(features:dict[str,dict[str,float]], dt:datetime, p:dict[str,Any]
         regime="crisis"
     elif btc["above200"] and btc["mom90"]>p["bull_mom90"] and breadth>=p["breadth_bull"]:
         regime="bull"
-    elif btc["above50"] and btc["mom28"]>p["rebound_mom28"] and breadth>=.35:
+    elif btc["above50"] and btc["mom28"]>p["rebound_mom28"] and breadth>=p["breadth_rebound"]:
         regime="rebound"
     elif (not btc["above200"]) and btc["mom90"]<p["bear_mom90"]:
         regime="bear"
@@ -135,8 +135,6 @@ def choose(features:dict[str,dict[str,float]], stores:dict[str,Any], dt:datetime
         elif regime in {"bear","transition"}:
             if funding>p["fund_min"]:
                 bot="Smart Arbitrage"
-            elif regime=="transition" and f["above200"] and f["mom28"]>0:
-                bot="Spot DCA"
             else:
                 continue
         else:
@@ -256,24 +254,41 @@ def run_policy(stores:dict[str,Any], params:dict[str,Any], start:datetime, end:d
             "regimes":dict(regimes),"bots":dict(bots),"pairs":dict(pairs)}
 
 def objective(s:dict[str,Any])->float:
-    # Premia crecimiento estable; castiga especialmente drawdowns >20%.
-    dd_pen=max(0.0,abs(s["mdd"])-.20)
-    vol_pen=max(0.0,s["vol"]-.35)
-    return 1.15*s["cagr"] + .22*s["r2"] + .18*s["rolling_26w_positive"] - 1.65*dd_pen - .30*vol_pen
+    # V2: prioriza una curva estructuralmente alcista y estable, no solo el capital final.
+    dd_pen=max(0.0,abs(s["mdd"])-.15)
+    vol_pen=max(0.0,s["vol"]-.25)
+    consistency_pen=max(0.0,.70-s["rolling_26w_positive"])
+    return 0.90*s["cagr"] + .34*s["r2"] + .34*s["rolling_26w_positive"] - 2.40*dd_pen - .45*vol_pen - .30*consistency_pen
 
 def parameter_grid():
     out=[]
-    for bull_exp in (.70,.82,.92):
-      for side_exp in (.30,.45,.60):
-       for topn in (2,3):
-        out.append({
-          "bull_exp":bull_exp,"rebound_exp":min(.75,bull_exp-.08),"side_exp":side_exp,
-          "transition_exp":.20,"bear_exp":.08,
-          "bull_mom90":.08,"breadth_bull":.50,"rebound_mom28":.04,"bear_mom90":-.08,
-          "side_mom28":.06,"event_cut":.65,"asset_mom28_min":.01,"high_vol":.80,
-          "grid_mom_abs":.07,"grid_vol_max":.85,"fund_min":0.00002,
-          "topn":topn,"switch_margin":.035,"max_asset":.42
-        })
+    # 24 configuraciones, elegidas solo con el tramo de entrenamiento.
+    for bull_exp in (.72,.84,.92):
+      for side_exp in (.08,.18):
+       for transition_exp in (.00,.08):
+        for topn in (2,3):
+         out.append({
+          "bull_exp":bull_exp,
+          "rebound_exp":min(.68,bull_exp-.12),
+          "side_exp":side_exp,
+          "transition_exp":transition_exp,
+          "bear_exp":.04,
+          "bull_mom90":.10,
+          "breadth_bull":.55,
+          "breadth_rebound":.45,
+          "rebound_mom28":.055,
+          "bear_mom90":-.07,
+          "side_mom28":.045,
+          "event_cut":.65,
+          "asset_mom28_min":.015,
+          "high_vol":.72,
+          "grid_mom_abs":.045,
+          "grid_vol_max":.68,
+          "fund_min":0.00005,
+          "topn":topn,
+          "switch_margin":.060,
+          "max_asset":.38
+         })
     return out
 
 def run():
@@ -310,7 +325,7 @@ def run():
 
         RESULT={
           "status":"complete",
-          "research_type":"Independent weekly regime/bot research; does NOT use current app scoring/allocation.",
+          "research_type":"Independent weekly regime/bot research V2; stability-first and does NOT use current app scoring/allocation.",
           "period":{"start":START.date().isoformat(),"train_end":train_end.date().isoformat(),"end":latest.date().isoformat(),"weeks":len(full["weeks"])},
           "best_params":best_params,"train":train["stats"],"validation":valid["stats"],"full":full["stats"],
           "btc_buy_hold_final":btc_final,
@@ -323,7 +338,7 @@ def run():
              "bots":"Spot Grid, Spot DCA, Recurring Buy, Smart Arbitrage. Cash/USDT is an explicit valid allocation.",
              "selection":"Independent regime rules using only prior price/volatility/momentum/breadth and known event-risk windows.",
              "validation":"Parameters selected only on training period; 2025+ kept out-of-sample.",
-             "objective":"CAGR + log-equity trend R² + positive rolling 26-week windows, with heavy penalties for >20% drawdown and excess volatility.",
+             "objective":"Stability-first: CAGR + log-equity trend R² + positive rolling 26-week windows, with strong penalties above 15% drawdown, excess volatility and low 26-week consistency.",
              "news_overlay":"Only a small set of dated systemic negative events, applied from their public date forward; no future headlines used.",
              "limitations":"Execution is a reproducible proxy, not exact historical private OKX fills; no claim of future profitability."
           }
